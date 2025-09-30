@@ -1,64 +1,200 @@
-#!/usr/bin/python
-from __future__ import print_function
-import socket,ssl
-from BaseHTTPServer import BaseHTTPRequestHandler,HTTPServer
-from websocket import create_connection, WebSocket
-from urlparse import parse_qs
+#!/usr/bin/env python3
+"""
+Web Socket Harness: Use traditional tools to assess web sockets.
+
+- Python 3 compatible
+- Thread-safe (uses ThreadingHTTPServer + a lock around ws send/recv)
+- Better error handling and reconnect logic
+- CLI options for port, proxy and TLS verification
+Requires: websocket-client (pip install websocket-client)
+"""
+
 import argparse
+import ssl
 import os
+import logging
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from websocket import create_connection, WebSocketException
 
+# Defaults
 LOOP_BACK_PORT_NUMBER = 8000
+RECONNECT_DELAY_SECONDS = 2
+WS_RECV_TIMEOUT = 5  # seconds
 
-def FuzzWebSocket(fuzz_value):
-    print(fuzz_value)
-    ws.send(ws_message.replace("[FUZZ]", str(fuzz_value[0])))
-    result =  ws.recv()
-    return result
+# Globals populated in main()
+ws = None
+ws_lock = threading.Lock()
+ws_message = ""
+args = None
+logger = logging.getLogger("ws_harness")
 
-def LoadMessage(file):
-    file_contents = ""
+
+def load_message(file_path):
+    """Read the message template file. Return string (empty on error)."""
+    if not os.path.isfile(file_path):
+        logger.error("Message file not found: %s", file_path)
+        return ""
     try:
-        if os.path.isfile(file):
-            f = open(file,'r')
-            file_contents = f.read()
-            f.close()
-    except:
-        print("Error reading file: %s" % file)
-        exit()
-    return file_contents
+        with open(file_path, "r", encoding="utf-8") as f:
+            return f.read()
+    except Exception as exc:
+        logger.exception("Error reading message file: %s", exc)
+        return ""
 
-class myWebServer(BaseHTTPRequestHandler):
-    
-    #Handler for the GET requests
-    def do_GET(self):
-        qs = parse_qs(self.path[2:])
-        fuzz_value = qs['fuzz']
-        result = FuzzWebSocket(fuzz_value)
-        self.send_response(200)
-        self.send_header('Content-type','text/html')
+
+def connect_ws(url, verify_tls=True, proxy_host=None, proxy_port=None):
+    """
+    Create a WebSocket connection and return it.
+    If verify_tls is False, certificate verification is disabled (useful for self-signed servers).
+    """
+    sslopt = {"cert_reqs": ssl.CERT_REQUIRED}
+    if not verify_tls:
+        sslopt = {"cert_reqs": ssl.CERT_NONE}
+
+    proxy_opts = {}
+    if proxy_host:
+        proxy_opts = {"http_proxy_host": proxy_host, "http_proxy_port": proxy_port or 8080}
+
+    # create_connection accepts sslopt and proxy kwargs
+    try:
+        conn = create_connection(url, sslopt=sslopt, **proxy_opts)
+        conn.settimeout(WS_RECV_TIMEOUT)
+        logger.info("Connected to WebSocket: %s", url)
+        return conn
+    except Exception:
+        logger.exception("Failed to connect to WebSocket: %s", url)
+        return None
+
+
+def fuzz_websocket(fuzz_value):
+    """
+    Send ws_message with [FUZZ] replaced by fuzz_value and return the response.
+    Uses a global ws with locking; will try to reconnect if needed.
+    """
+    global ws, ws_message, args
+    if ws_message is None:
+        return "No ws message loaded"
+
+    payload = ws_message.replace("[FUZZ]", str(fuzz_value))
+
+    # Ensure we have an active connection, else attempt reconnect
+    attempt = 0
+    while attempt < 2:
+        with ws_lock:
+            if ws is None:
+                logger.debug("No WS connection; attempting to reconnect...")
+                ws = connect_ws(args.url, verify_tls=not args.no_verify, proxy_host=args.proxy_host, proxy_port=args.proxy_port)
+                if ws is None:
+                    attempt += 1
+                    time.sleep(RECONNECT_DELAY_SECONDS)
+                    continue
+
+            try:
+                logger.debug("Sending payload: %s", payload)
+                ws.send(payload)
+                # receive may raise on timeout/closed socket
+                response = ws.recv()
+                logger.debug("Received response (len=%d)", len(response) if response else 0)
+                return response
+            except (WebSocketException, OSError) as we:
+                logger.warning("WebSocket send/recv error: %s -- will attempt reconnect", we)
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+                ws = None
+                attempt += 1
+                time.sleep(RECONNECT_DELAY_SECONDS)
+                continue
+
+    return "ERROR: Unable to send/receive after reconnect attempts"
+
+
+class MyWebServer(BaseHTTPRequestHandler):
+    """HTTP handler that accepts GET requests with ?fuzz=... and proxies them to websocket."""
+
+    def _send_text_response(self, status_code, text, content_type="text/plain; charset=utf-8"):
+        self.send_response(status_code)
+        self.send_header("Content-type", content_type)
+        # CORS is helpful when using browser-based tools
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(result)
+        if isinstance(text, str):
+            text = text.encode("utf-8")
+        self.wfile.write(text)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        # expected: ?fuzz=value
+        fuzz_list = qs.get("fuzz")
+        if not fuzz_list:
+            self._send_text_response(400, "Missing required parameter 'fuzz'\n")
+            return
+
+        fuzz_value = fuzz_list[0]
+        logger.info("Received HTTP fuzz request: %s", fuzz_value)
+        result = fuzz_websocket(fuzz_value)
+        # Return 200 OK and the raw text response
+        self._send_text_response(200, result)
+
+
+def run_server(listen_host, listen_port):
+    server = ThreadingHTTPServer((listen_host, listen_port), MyWebServer)
+    logger.info("Started HTTP server on %s:%d", listen_host, listen_port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        logger.info("Keyboard interrupt, shutting down server")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def main():
+    global ws, ws_message, args
+
+    parser = argparse.ArgumentParser(description="Web Socket Harness: Use traditional tools to assess web sockets")
+    parser.add_argument("-u", "--url", required=True, help="The remote WebSocket URL to target (ws:// or wss://).")
+    parser.add_argument("-m", "--message", required=True, help="File containing WebSocket message template with [FUZZ] placeholder.")
+    parser.add_argument("-p", "--port", type=int, default=LOOP_BACK_PORT_NUMBER, help="Local HTTP port to listen on (default 8000).")
+    parser.add_argument("--host", default="127.0.0.1", help="Local HTTP host to bind (default 127.0.0.1).")
+    parser.add_argument("--no-verify", action="store_true", help="Disable TLS cert verification for wss:// (insecure).")
+    parser.add_argument("--proxy-host", help="Optional HTTP proxy host for websocket-client.")
+    parser.add_argument("--proxy-port", type=int, help="Optional HTTP proxy port for websocket-client.")
+    parser.add_argument("--log", default="INFO", help="Logging level (DEBUG, INFO, WARNING, ERROR).")
+    args = parser.parse_args()
+
+    # Configure logging
+    logging.basicConfig(level=getattr(logging, args.log.upper(), logging.INFO),
+                        format="%(asctime)s [%(levelname)s] %(message)s")
+
+    ws_message = load_message(args.message)
+    if not ws_message:
+        logger.error("Message template empty or could not be loaded. Exiting.")
         return
 
-parser = argparse.ArgumentParser(description='Web Socket Harness: Use traditional tools to assess web sockets')
-parser.add_argument('-u','--url', help='The remote WebSocket URL to target.',required=True)
-parser.add_argument('-m','--message', help='A file that contains the WebSocket message template to send. Please place [FUZZ] where injection is desired.',required=True)
-args = parser.parse_args()
+    # initial connect
+    ws = connect_ws(args.url, verify_tls=not args.no_verify, proxy_host=args.proxy_host, proxy_port=args.proxy_port)
+    if ws is None:
+        logger.warning("Initial WebSocket connect failed. Server will still start and attempt reconnects on requests.")
 
-ws_message = LoadMessage(args.message)
+    # Run HTTP server (blocks)
+    try:
+        run_server(args.host, args.port)
+    finally:
+        # cleanup
+        with ws_lock:
+            try:
+                if ws:
+                    ws.close()
+                    logger.info("WebSocket closed.")
+            except Exception:
+                pass
 
-ws = create_connection(args.url,sslopt={"cert_reqs": ssl.CERT_NONE},header={},http_proxy_host="", http_proxy_port=8080)
 
-try:
-    #Create a web server and define the handler to manage the
-    #incoming request
-    server = HTTPServer(('', LOOP_BACK_PORT_NUMBER), myWebServer)
-    print('Started httpserver on port ' , LOOP_BACK_PORT_NUMBER)
-    
-    #Wait forever for incoming http requests
-    server.serve_forever()
-
-except KeyboardInterrupt:
-    print('^C received, shutting down the web server')
-    server.socket.close()
-    ws.close()
+if __name__ == "__main__":
+    main()
